@@ -84,7 +84,7 @@ graph TD
         Server_MainThread -- Creëert per client --> Server_ClientHandlerThread
         Server_ClientHandlerThread -- Leest van --> ClientSocket["Client Socket"]
         Server_ClientHandlerThread -- Schrijft naar --> ClientSocket
-        Server_ClientHandlerThread -- Database operaties --> DatabasePool["SQLite Connection Pool<br/>(in Database.py)"]
+        Server_ClientHandlerThread -- Database operaties --> DatabasePool["PostgreSQL Connection Pool<br/>(in DatabasePostgres.py)"]
         Server_ClientHandlerThread -- Gebruikt --> DataProcessor["DataProcessor Instantie"]
         
         %% Server-side message queue for sending to client

@@ -31,7 +31,7 @@ from PySide6.QtWidgets import (
     QDateEdit, QDoubleSpinBox, QStackedWidget, QListWidget, QListWidgetItem
 )
 from PySide6.QtGui import QPixmap, QFont, QIcon, QPalette, QColor
-from PySide6.QtCore import Qt, QTimer, Signal, Slot, QObject, QSettings, QDate
+from PySide6.QtCore import Qt, QTimer, Signal, Slot, QObject, QSettings, QDate, QThread, QThreadPool, QRunnable
 
 # Import necessary for rendering Matplotlib figure in Qt
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
@@ -50,6 +50,29 @@ logging.basicConfig(
 )
 logger = logging.getLogger('client_gui')
 
+
+class QueryResultProcessor(QRunnable):
+    """Worker thread for processing large query results"""
+    
+    def __init__(self, result_data, callback):
+        super().__init__()
+        self.result_data = result_data
+        self.callback = callback
+        self.setAutoDelete(True)
+    
+    def run(self):
+        """Process the query result in background thread"""
+        try:
+            processed_data = self.process_result(self.result_data)
+            self.callback(processed_data)  # Call as function, not .emit
+        except Exception as e:
+            import traceback
+            self.callback({'error': f'{e}\n{traceback.format_exc()}'})
+    
+    def process_result(self, result_data):
+        """Process the query result data"""
+        # Add any heavy processing here if needed
+        return result_data
 
 
 # Bridge class to convert client callbacks to Qt signals
@@ -182,6 +205,10 @@ class ClientGUI(QMainWindow):
         self.callbacks_bridge = ClientCallbacksBridge()
         self.plot_dialog = None # To store reference to plot dialog
         self.tab_reset_handlers = {} # <--- ADD THIS LINE
+        
+        # Thread pool for async processing
+        self.thread_pool = QThreadPool()
+        self.thread_pool.setMaxThreadCount(4)  # Limit concurrent threads
 
         # Load or default theme
         self.current_theme = self.settings.value("theme", "dark") # Default to dark
@@ -478,7 +505,7 @@ class ClientGUI(QMainWindow):
              self.update_query_params() # Fetch metadata AFTER successful login
     
     def on_query_result(self, result):
-        """Handle results received from the server"""
+        """Handle results received from the server with async processing for large results"""
         logger.info(f"Received query result: {type(result)}")
 
         # Check if the result is for metadata
@@ -528,9 +555,19 @@ class ClientGUI(QMainWindow):
             
         # Check if the result contains data for the table (and no plot was handled)
         if 'data' in result:
-            # This block is now only reached if fig_plot was None/False
-            self.query_tab.display_results(result)
-            logger.info("Query data result received and sent to display.")
+            # Check if this is a large dataset that needs async processing
+            data_size = len(result.get('data', []))
+            if data_size > 1000:  # Process large datasets asynchronously
+                logger.info(f"Large dataset detected ({data_size} rows), processing asynchronously")
+                self.status_bar.showMessage("Processing large dataset...", 3000)
+                
+                # Create worker for async processing
+                worker = QueryResultProcessor(result, self.query_result_processed)
+                self.thread_pool.start(worker)
+            else:
+                # Small dataset, process immediately
+                self.query_tab.display_results(result)
+                logger.info("Query data result received and sent to display.")
         else:
             # Handle case where neither plot nor data is present 
             logger.warning("Query result received with OK status but no data or plot.")
@@ -1122,6 +1159,21 @@ class ClientGUI(QMainWindow):
     # @Slot(object)
     # def on_plot_clicked(self, fig):
     #     ...
+
+    @Slot(object)
+    def query_result_processed(self, processed_result):
+        """Called when async query result processing is complete"""
+        if 'error' in processed_result:
+            self.on_error(f"Error processing query result: {processed_result['error']}")
+            return
+        
+        try:
+            self.query_tab.display_results(processed_result)
+            self.status_bar.showMessage("Query results displayed", 3000)
+            logger.info("Large query result processed and displayed successfully")
+        except Exception as e:
+            logger.error(f"Error displaying processed query result: {e}", exc_info=True)
+            self.on_error(f"Error displaying query results: {e}")
 
 
 if __name__ == "__main__":

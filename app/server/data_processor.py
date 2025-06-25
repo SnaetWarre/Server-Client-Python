@@ -13,6 +13,12 @@ import logging
 import uuid
 import tempfile 
 import json # for the geojson parsing
+import threading
+import time
+import gc
+import psutil
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
+from functools import wraps
 from shared.constants import DESCENT_CODE_MAP, ARREST_TYPE_CODE_MAP
 from datetime import datetime
 
@@ -21,6 +27,42 @@ sns.set_palette('viridis')
 
 logger = logging.getLogger('data_processor')
 
+def timeout_handler(timeout_seconds=30):
+    """Decorator to add timeout to query processing"""
+    def decorator(func):
+        @wraps(func)
+        def wrapper(*args, **kwargs):
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                future = executor.submit(func, *args, **kwargs)
+                try:
+                    return future.result(timeout=timeout_seconds)
+                except TimeoutError:
+                    logger.error(f"Query {func.__name__} timed out after {timeout_seconds} seconds")
+                    return {'status': 'error', 'message': f'Query timed out after {timeout_seconds} seconds'}
+        return wrapper
+    return decorator
+
+def memory_monitor(func):
+    """Decorator to monitor memory usage"""
+    @wraps(func)
+    def wrapper(*args, **kwargs):
+        process = psutil.Process()
+        mem_before = process.memory_info().rss / 1024 / 1024  # MB
+        logger.info(f"Memory before {func.__name__}: {mem_before:.1f} MB")
+        
+        try:
+            result = func(*args, **kwargs)
+            mem_after = process.memory_info().rss / 1024 / 1024  # MB
+            logger.info(f"Memory after {func.__name__}: {mem_after:.1f} MB (delta: {mem_after - mem_before:.1f} MB)")
+            return result
+        except Exception as e:
+            logger.error(f"Error in {func.__name__}: {e}")
+            raise
+        finally:
+            # Force garbage collection
+            gc.collect()
+    return wrapper
+
 class DataProcessor:
     """Data processor for handling queries on the dataset"""
     
@@ -28,13 +70,63 @@ class DataProcessor:
         """Initialize data processor with dataset"""
         self.dataset_path = dataset_path
         self.df = None
+        self._df_lock = threading.Lock()  # Thread safety for DataFrame access
+        self._query_executor = ThreadPoolExecutor(max_workers=4)  # Limit concurrent queries
+        self._temp_files = set()  # Track temporary files for cleanup
+        self._temp_files_lock = threading.Lock()  # Thread safety for temp files
         self.load_data()
     
     def load_data(self):
-        """Load dataset"""
+        """Load dataset with optimizations"""
         try:
-            self.df = pd.read_csv(self.dataset_path, low_memory=False)
+            # Load only essential columns first
+            essential_cols = ['Arrest Date', 'Age', 'Arrest Hour', 'Arrest Type Code', 
+                            'Area Name', 'Address', 'Charge Group Description', 
+                            'Descent Code', 'Sex Code', 'Report ID']
+            
+            # Check if coordinate columns exist
+            if os.path.exists(self.dataset_path):
+                sample_df = pd.read_csv(self.dataset_path, nrows=1)
+                if 'LAT' in sample_df.columns and 'LON' in sample_df.columns:
+                    essential_cols.extend(['LAT', 'LON'])
+                if 'Location_GeoJSON' in sample_df.columns:
+                    essential_cols.append('Location_GeoJSON')
+            
+            # Load data without strict dtype conversions first
+            self.df = pd.read_csv(
+                self.dataset_path, 
+                low_memory=False,
+                usecols=essential_cols,
+                parse_dates=['Arrest Date']
+            )
+            
             print(f"Dataset loaded with {len(self.df)} rows and {len(self.df.columns)} columns")
+            
+            # Now apply safe dtype optimizations
+            try:
+                # Only convert to int8 if the data is actually integer-like
+                if 'Age' in self.df.columns:
+                    # Check if Age column can be safely converted to int
+                    age_series = pd.to_numeric(self.df['Age'], errors='coerce')
+                    if age_series.notna().all():
+                        self.df['Age'] = age_series.astype('int8')
+                
+                if 'Arrest Hour' in self.df.columns:
+                    # Check if Arrest Hour column can be safely converted to int
+                    hour_series = pd.to_numeric(self.df['Arrest Hour'], errors='coerce')
+                    if hour_series.notna().all():
+                        self.df['Arrest Hour'] = hour_series.astype('int8')
+                
+                # Convert categorical columns safely
+                categorical_cols = ['Arrest Type Code', 'Area Name', 'Charge Group Description', 
+                                  'Descent Code', 'Sex Code']
+                for col in categorical_cols:
+                    if col in self.df.columns:
+                        self.df[col] = self.df[col].astype('category')
+                        
+            except Exception as dtype_error:
+                print(f"Warning: Could not apply all dtype optimizations: {dtype_error}")
+                # Continue with original dtypes if optimization fails
             
             # Convert date columns to datetime if they exist
             for col in self.df.columns:
@@ -74,6 +166,48 @@ class DataProcessor:
             print(f"Error loading dataset: {e}")
             return False
     
+    def get_filtered_dataframe(self, filters=None):
+        """Get a filtered copy of the DataFrame with memory optimization"""
+        with self._df_lock:
+            if filters is None:
+                return self.df.copy()
+            
+            # Apply filters efficiently
+            mask = pd.Series([True] * len(self.df), index=self.df.index)
+            
+            for column, condition in filters.items():
+                if column in self.df.columns:
+                    if isinstance(condition, dict):
+                        if 'min' in condition:
+                            mask &= (self.df[column] >= condition['min'])
+                        if 'max' in condition:
+                            mask &= (self.df[column] <= condition['max'])
+                        if 'values' in condition:
+                            mask &= self.df[column].isin(condition['values'])
+                    else:
+                        mask &= (self.df[column] == condition)
+            
+            return self.df[mask].copy()
+    
+    def process_query_async(self, query_type, parameters=None):
+        """Process a query asynchronously with timeout"""
+        if self.df is None:
+            return {'status': 'error', 'message': 'Dataset not loaded'}
+        
+        if parameters is None:
+            parameters = {}
+        
+        try:
+            # Submit query to thread pool
+            future = self._query_executor.submit(self.process_query, query_type, parameters)
+            return future.result(timeout=60)  # 60 second timeout
+        except TimeoutError:
+            logger.error(f"Query {query_type} timed out")
+            return {'status': 'error', 'message': 'Query timed out'}
+        except Exception as e:
+            logger.error(f"Error processing query {query_type}: {e}", exc_info=True)
+            return {'status': 'error', 'message': f'Error processing query: {str(e)}'}
+    
     def process_query(self, query_type, parameters=None):
         """
         Process a query based on query type and parameters
@@ -88,7 +222,17 @@ class DataProcessor:
             parameters = {}
         
         try:
-            if query_type == 'age_distribution':
+            # Map 'query1', 'query2', etc. to the correct methods
+            if query_type == 'query1':
+                return self.process_query1(parameters)
+            elif query_type == 'query2':
+                return self.process_query2(parameters)
+            elif query_type == 'query3':
+                return self.process_query3(parameters)
+            elif query_type == 'query4':
+                return self.process_query4(parameters)
+            # Legacy/other query types
+            elif query_type == 'age_distribution':
                 return self.get_age_distribution(parameters)
             elif query_type == 'top_charge_groups':
                 return self.get_top_charge_groups(parameters)
@@ -118,65 +262,74 @@ class DataProcessor:
                 'traceback': traceback.format_exc()
             }
     
+    def _safe_to_str(self, df, columns):
+        """Convert specified columns to string if they are categorical (inplace)."""
+        for col in columns:
+            if col in df.columns and pd.api.types.is_categorical_dtype(df[col]):
+                df[col] = df[col].astype(str)
+        return df
+
+    def _df_to_records_and_headers(self, df):
+        # Convert all columns to string and return records and headers
+        df = df.copy()
+        for col in df.columns:
+            df[col] = df[col].astype(str)
+        return df.to_dict(orient='records'), list(df.columns)
+
     def get_age_distribution(self, parameters):
-        """Get age distribution of arrested individuals"""
         age_counts = self.df['Age'].value_counts().sort_index().reset_index()
         age_counts.columns = ['Age', 'Count']
-        
+        data, headers = self._df_to_records_and_headers(age_counts)
         fig, ax = plt.subplots(figsize=(10, 6))
         sns.histplot(self.df['Age'], bins=30, kde=True, ax=ax)
         ax.set_title('Age Distribution of Arrested Individuals')
         ax.set_xlabel('Age')
         ax.set_ylabel('Count')
         ax.grid(True)
-        
         return {
-            'status': 'ok',
-            'data': age_counts,
+            'status': 'OK',
+            'data': data,
+            'headers': headers,
             'figure': fig,
             'title': 'Age Distribution of Arrested Individuals'
         }
     
     def get_top_charge_groups(self, parameters):
-        """Get top charge groups by frequency"""
         n = parameters.get('n', 10)
         n = int(n)
-        
         top_charges = self.df['Charge Group Description'].value_counts().head(n).reset_index()
         top_charges.columns = ['Charge Group', 'Count']
-        
+        data, headers = self._df_to_records_and_headers(top_charges)
         fig, ax = plt.subplots(figsize=(12, 8))
         sns.barplot(x='Count', y='Charge Group', data=top_charges, ax=ax)
         ax.set_title(f'Top {n} Charge Groups')
         ax.set_xlabel('Count')
         ax.set_ylabel('Charge Group')
         ax.grid(True, axis='x')
-        
         return {
-            'status': 'ok',
-            'data': top_charges,
+            'status': 'OK',
+            'data': data,
+            'headers': headers,
             'figure': fig,
             'title': f'Top {n} Charge Groups'
         }
     
     def get_arrests_by_area(self, parameters):
-        """Get arrests by geographic area"""
         n = parameters.get('n', 15)
         n = int(n)
-        
         area_counts = self.df['Area Name'].value_counts().head(n).reset_index()
         area_counts.columns = ['Area', 'Count']
-        
+        data, headers = self._df_to_records_and_headers(area_counts)
         fig, ax = plt.subplots(figsize=(12, 8))
         sns.barplot(x='Count', y='Area', data=area_counts, ax=ax)
         ax.set_title(f'Top {n} Areas by Number of Arrests')
         ax.set_xlabel('Number of Arrests')
         ax.set_ylabel('Area')
         ax.grid(True, axis='x')
-        
         return {
-            'status': 'ok',
-            'data': area_counts,
+            'status': 'OK',
+            'data': data,
+            'headers': headers,
             'figure': fig,
             'title': f'Top {n} Areas by Number of Arrests'
         }
@@ -649,8 +802,7 @@ class DataProcessor:
             result_df['Arrest Date'] = result_df['Arrest Date'].dt.strftime('%Y-%m-%d') # Format date for display
 
             # Prepare results
-            data = result_df.to_dict(orient='records')
-            headers = output_cols
+            data, headers = self._df_to_records_and_headers(result_df)
             return {'status': 'OK', 'data': data, 'headers': headers, 'title': f'Arrests in {area}'}
 
         except KeyError as ke:
@@ -704,8 +856,7 @@ class DataProcessor:
                  trend_data['Date'] = trend_data['Date'].dt.strftime('%Y')
 
             # Prepare results
-            data = trend_data.to_dict(orient='records')
-            headers = ['Date', 'Arrest Count']
+            data, headers = self._df_to_records_and_headers(trend_data)
             title = f'Trend for {charge_group} ({granularity.capitalize()})'
 
             return {'status': 'OK', 'data': data, 'headers': headers, 'title': title}
@@ -717,114 +868,89 @@ class DataProcessor:
             logger.error(f"Error processing Query 2: {e}", exc_info=True)
             return {'status': 'error', 'message': f"Error processing query: {e}"}
 
-
     def process_query3(self, params):
-        """
-        Query 3: Demografische Analyse van Arrestaties (Graph)
-        params: {'sex_codes': list[str], 'descent_codes': list[str], 'charge_group': str | None, 'arrest_type_code': str | None, 'generate_plot': bool}
-        """
         logger.info(f"Processing Query 3 with params: {params}")
         if self.df.empty: return {'status': 'error', 'message': 'Dataset not loaded'}
-
         try:
             sex_codes = params['sex_codes']
             descent_codes = params['descent_codes']
-            charge_group = params.get('charge_group') # Optional
-            arrest_type_code = params.get('arrest_type_code') # <-- ADDED: Get arrest_type_code
+            charge_group = params.get('charge_group')
+            arrest_type_code = params.get('arrest_type_code')
 
             # Filter data
             filtered_df = self.df[
                 self.df['Sex Code'].isin(sex_codes) &
                 self.df['Descent Code'].isin(descent_codes)
             ]
-
             if charge_group:
                 filtered_df = filtered_df[filtered_df['Charge Group Description'] == charge_group]
-
-            # --- ADDED: Filter by arrest_type_code if provided ---
             if arrest_type_code and 'Arrest Type Code' in filtered_df.columns:
                 filtered_df = filtered_df[filtered_df['Arrest Type Code'] == arrest_type_code]
-            # -----------------------------------------------------
+
+            filtered_df = filtered_df.copy()
+            filtered_df['Descent Code'] = filtered_df['Descent Code'].astype(str)
+            filtered_df['Sex Code'] = filtered_df['Sex Code'].astype(str)
 
             if filtered_df.empty:
-                 descent_names = [DESCENT_CODE_MAP.get(dc, dc) for dc in descent_codes]
-                 sex_names = ["Male" if sc == 'M' else "Female" if sc == 'F' else sc for sc in sex_codes]
-                 title = f'Arrests by Descent ({", ".join(descent_names)}) and Sex ({", ".join(sex_names)}) - No Data'
-                 if charge_group:
-                      title += f' for {charge_group}'
-                 # --- ADDED: Append arrest type to "No Data" title ---
-                 if arrest_type_code:
-                     arrest_type_desc = ARREST_TYPE_CODE_MAP.get(arrest_type_code, arrest_type_code)
-                     title += f' (Type: {arrest_type_desc})'
-                 # -------------------------------------------------
-                 return {'status': 'OK', 'data': [], 'headers': [], 'plot': None, 'title': title}
+                descent_names = [DESCENT_CODE_MAP.get(dc, dc) for dc in descent_codes]
+                sex_names = ["Male" if sc == 'M' else "Female" if sc == 'F' else sc for sc in sex_codes]
+                title = f'Arrests by Descent ({", ".join(descent_names)}) and Sex ({", ".join(sex_names)}) - No Data'
+                if charge_group:
+                    title += f' for {charge_group}'
+                if arrest_type_code:
+                    arrest_type_desc = ARREST_TYPE_CODE_MAP.get(arrest_type_code, arrest_type_code)
+                    title += f' (Type: {arrest_type_desc})'
+                return {'status': 'OK', 'data': [], 'headers': [], 'plot': None, 'title': title}
 
-            # --- NEW Plotting Logic --- 
-            
-            # 1. Calculate counts grouped by Descent and Sex
             summary_data = filtered_df.groupby(['Descent Code', 'Sex Code']).size().reset_index(name='Count')
-            
-            # 2. Map Descent Code to Description
-            summary_data['Descent'] = summary_data['Descent Code'].map(DESCENT_CODE_MAP)
-            # Handle any codes not in the map (though get_unique_descent_codes should have description)
-            summary_data['Descent'] = summary_data['Descent'].fillna(summary_data['Descent Code'].apply(lambda x: f"Unknown ({x})"))
-            
-            # 3. Create the plot using object-oriented approach
+            for col in summary_data.columns:
+                summary_data[col] = summary_data[col].astype(str)
+            summary_data['Descent'] = summary_data['Descent Code'].map(DESCENT_CODE_MAP).fillna(
+                summary_data['Descent Code'].apply(lambda x: f"Unknown ({x})"))
+            summary_data['Descent'] = summary_data['Descent'].astype(str)
+
+            # Ensure all combinations are present
+            all_descents = sorted(set(summary_data['Descent']))
+            all_sexes = sorted(set(summary_data['Sex Code']))
+            import itertools
+            full_index = pd.DataFrame(list(itertools.product(all_descents, all_sexes)), columns=['Descent', 'Sex Code'])
+            summary_data = pd.merge(full_index, summary_data, on=['Descent', 'Sex Code'], how='left').fillna({'Count': 0})
+            summary_data['Count'] = summary_data['Count'].astype(int)
+
             fig, ax = plt.subplots(figsize=(12, 7))
-            
             plot_title = 'Arrests by Descent'
             if len(sex_codes) == 1:
-                 sex_name = "Male" if sex_codes[0] == 'M' else "Female" if sex_codes[0] == 'F' else sex_codes[0]
-                 plot_title += f' ({sex_name})'
-                 # Plot single bars using the created axes object `ax`
-                 # Assign x to hue and hide legend to satisfy future seaborn requirements
-                 sns.barplot(data=summary_data, x='Descent', y='Count', hue='Descent', palette='viridis', ax=ax, legend=False)
-            else: # Both sexes selected
-                 plot_title += ' (Male vs Female)'
-                 # Plot grouped bars using hue and the created axes object `ax`
-                 sns.barplot(data=summary_data, x='Descent', y='Count', hue='Sex Code', palette='coolwarm', ax=ax)
-                 ax.legend(title='Sex Code')
-                 
-            # Add charge group to title if specified
+                sex_name = "Male" if sex_codes[0] == 'M' else "Female" if sex_codes[0] == 'F' else sex_codes[0]
+                plot_title += f' ({sex_name})'
+                sns.barplot(data=summary_data, x='Descent', y='Count', hue='Descent', palette='viridis', ax=ax, legend=False)
+            else:
+                plot_title += ' (Male vs Female)'
+                sns.barplot(data=summary_data, x='Descent', y='Count', hue='Sex Code', palette='coolwarm', ax=ax)
+                ax.legend(title='Sex Code')
             if charge_group:
-                 plot_title += f'\nCharge Group: {charge_group}'
-            
-            # --- ADDED: Append arrest type to plot_title ---
+                plot_title += f'\nCharge Group: {charge_group}'
             if arrest_type_code:
                 arrest_type_desc = ARREST_TYPE_CODE_MAP.get(arrest_type_code, arrest_type_code)
                 plot_title += f'\nArrest Type: {arrest_type_desc}'
-            # ----------------------------------------------
-                 
             ax.set_title(plot_title)
             ax.set_xlabel('Descent')
             ax.set_ylabel('Number of Arrests')
-            # Use ax.tick_params for label rotation
-            ax.tick_params(axis='x', rotation=45, labelsize='medium') 
-            # Set horizontal alignment manually if needed after rotation
+            ax.tick_params(axis='x', rotation=45, labelsize='medium')
             plt.setp(ax.get_xticklabels(), ha="right", rotation_mode="anchor")
             ax.grid(True, axis='y', linestyle='--', alpha=0.7)
-            fig.tight_layout() # Call tight_layout on the figure object
-            
-            # --- End Plotting Logic ---
+            fig.tight_layout()
 
-            # # Get the figure object << No longer needed, we have `fig`
-            # fig = plt.gcf()
-
-            # Prepare return data (return figure object, not bytes)
-            data_for_table = summary_data.to_dict(orient='records')
-            headers_for_table = ['Descent', 'Sex Code', 'Count']
-
+            data_for_table, headers_for_table = self._df_to_records_and_headers(summary_data)
             return {
                 'status': 'OK',
                 'data': data_for_table,
                 'headers': headers_for_table,
-                'plot': fig,                  # Return the figure object
+                'plot': fig,
                 'title': plot_title
-             }
-
+            }
         except KeyError as ke:
-             logger.error(f"Query 3 failed - Missing column: {ke}")
-             return {'status': 'error', 'message': f"Query failed: Server data missing expected column '{ke}'."}
+            logger.error(f"Query 3 failed - Missing column: {ke}")
+            return {'status': 'error', 'message': f"Query failed: Server data missing expected column '{ke}'."}
         except Exception as e:
             logger.error(f"Error processing Query 3: {e}", exc_info=True)
             return {'status': 'error', 'message': f"Error processing query: {e}"}
@@ -842,6 +968,8 @@ class DataProcessor:
         r = 6371 # Radius of Earth in kilometers
         return c * r
 
+    @timeout_handler(120)  # 2 minute timeout for map generation
+    @memory_monitor
     def process_query4(self, params):
         """
         Query 4: Geografische Hotspots van Arrestaties
@@ -861,7 +989,18 @@ class DataProcessor:
             end_date = pd.to_datetime(params['end_date']).replace(hour=23, minute=59, second=59)
             arrest_type_code = params.get('arrest_type_code')
 
-            df_working = self.df.copy() # Work with a copy
+            # Use filtered DataFrame to reduce memory usage
+            filters = {
+                'Arrest Date': {'min': start_date, 'max': end_date}
+            }
+            if arrest_type_code and 'Arrest Type Code' in self.df.columns:
+                filters['Arrest Type Code'] = {'values': [arrest_type_code]}
+            
+            df_working = self.get_filtered_dataframe(filters)
+            
+            if df_working.empty:
+                final_title = f'Arrests within {radius_km}km of ({center_lat:.4f}, {center_lon:.4f}) (No Results)'
+                return {'status': 'OK', 'data': [], 'headers': [], 'map_filepath': None, 'title': final_title}
 
             has_geojson_col = 'Location_GeoJSON_Parsed' in df_working.columns
 
@@ -883,25 +1022,25 @@ class DataProcessor:
 
             df_working['extracted_LAT'] = pd.to_numeric(df_working['extracted_LAT'], errors='coerce')
             df_working['extracted_LON'] = pd.to_numeric(df_working['extracted_LON'], errors='coerce')
-            # --- End Coordinate Extraction ---
+            
+            # Remove rows with invalid coordinates
+            df_working = df_working.dropna(subset=['extracted_LAT', 'extracted_LON'])
+            
+            if df_working.empty:
+                final_title = f'Arrests within {radius_km}km of ({center_lat:.4f}, {center_lon:.4f}) (No Results)'
+                return {'status': 'OK', 'data': [], 'headers': [], 'map_filepath': None, 'title': final_title}
 
-
-            # (Keep the efficient bounding box + precise radius filter)
+            # --- Efficient bounding box + precise radius filter ---
             lat_degrees_delta = radius_km / 111.0
             lon_degrees_delta = radius_km / (111.0 * np.cos(np.radians(center_lat)))
             min_lat, max_lat = center_lat - lat_degrees_delta, center_lat + lat_degrees_delta
             min_lon, max_lon = center_lon - lon_degrees_delta, center_lon + lon_degrees_delta
 
             df_filtered = df_working[
-                (df_working['Arrest Date'] >= start_date) &
-                (df_working['Arrest Date'] <= end_date) &
                 df_working['extracted_LAT'].notna() & df_working['extracted_LON'].notna() &
                 (df_working['extracted_LAT'] >= min_lat) & (df_working['extracted_LAT'] <= max_lat) &
                 (df_working['extracted_LON'] >= min_lon) & (df_working['extracted_LON'] <= max_lon)
             ]
-
-            if arrest_type_code and 'Arrest Type Code' in df_filtered.columns:
-                df_filtered = df_filtered[df_filtered['Arrest Type Code'] == arrest_type_code]
             
             map_filepath_abs = None # Initialize
             if not df_filtered.empty:
@@ -949,6 +1088,9 @@ class DataProcessor:
                         map_filepath_abs = os.path.abspath(os.path.join(system_temp_dir, map_basename))
                         m.save(map_filepath_abs)
                         
+                        # Track the temporary file for cleanup
+                        self.add_temp_file(map_filepath_abs)
+                        
                         logger.info(f"Query 4: Folium map with {len(df_to_plot)} markers saved to {map_filepath_abs}.")
 
                     except Exception as map_err:
@@ -975,8 +1117,7 @@ class DataProcessor:
             result_df = df_filtered[output_cols].sort_values(by='distance_km')
             if 'Arrest Date' in result_df.columns: result_df['Arrest Date'] = result_df['Arrest Date'].dt.strftime('%Y-%m-%d')
             if 'distance_km' in result_df.columns: result_df['distance_km'] = result_df['distance_km'].round(2)
-            data = result_df.to_dict(orient='records')
-            headers = output_cols
+            data, headers = self._df_to_records_and_headers(result_df)
 
             logger.info(f"PROCESSOR_QUERY4: Returning map_filepath: {map_filepath_abs}")
 
@@ -988,3 +1129,29 @@ class DataProcessor:
         except Exception as e:
             logger.error(f"Error processing Query 4: {e}", exc_info=True)
             return {'status': 'error', 'message': f"Error processing query: {e}"}
+
+    def cleanup_temp_files(self):
+        """Clean up temporary files created by this processor"""
+        with self._temp_files_lock:
+            for temp_file in self._temp_files.copy():
+                try:
+                    if os.path.exists(temp_file):
+                        os.remove(temp_file)
+                        logger.info(f"Cleaned up temporary file: {temp_file}")
+                except Exception as e:
+                    logger.warning(f"Failed to clean up temporary file {temp_file}: {e}")
+            self._temp_files.clear()
+    
+    def add_temp_file(self, filepath):
+        """Add a temporary file to the cleanup list"""
+        with self._temp_files_lock:
+            self._temp_files.add(filepath)
+    
+    def __del__(self):
+        """Cleanup when the processor is destroyed"""
+        try:
+            self.cleanup_temp_files()
+            if hasattr(self, '_query_executor'):
+                self._query_executor.shutdown(wait=False)
+        except Exception as e:
+            logger.error(f"Error during DataProcessor cleanup: {e}")
