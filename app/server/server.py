@@ -19,7 +19,7 @@ from shared.constants import *
 from shared.protocol import Message
 
 # Import server modules
-from .database import Database
+from .database_postgres import DatabasePostgres
 from .data_processor import DataProcessor
 
 # --- Configure logging to file ---
@@ -47,7 +47,7 @@ class Server:
         self.running = False
         self.clients = []
         self.clients_lock = threading.Lock() # Lock for clients list
-        self.db = Database()
+        self.db = DatabasePostgres()
         self.data_processor = DataProcessor()
         
         # Activity log for the server (for the GUI)
@@ -58,6 +58,10 @@ class Server:
         self.on_activity_log = None
         self.on_client_list_update = None
         self.on_all_clients_update = None # Callback for new registrations
+        
+        # Cleanup timer
+        self.cleanup_timer = None
+        self.last_cleanup_time = time.time()
     
     def start(self):
         """Start the server"""
@@ -66,8 +70,8 @@ class Server:
         if getattr(self.db, '_closed', False):
             try:
                 logger.info("Reinitializing database pool after previous stop()")
-                # Re-create the Database instance (uses same db_path & pool_size)
-                self.db = Database(self.db.db_path, self.db.pool_size)
+                # Re-create the Database instance
+                self.db = DatabasePostgres()
             except Exception as e:
                 logger.error(f"Failed to reinitialize database pool: {e}", exc_info=True)
                 self.log_activity(f"Error reinitializing database: {e}")
@@ -88,6 +92,11 @@ class Server:
             accept_thread = threading.Thread(target=self.accept_clients)
             accept_thread.daemon = True
             accept_thread.start()
+            
+            # Start cleanup thread
+            cleanup_thread = threading.Thread(target=self.periodic_cleanup)
+            cleanup_thread.daemon = True
+            cleanup_thread.start()
             
             return True
         except Exception as e:
@@ -379,6 +388,41 @@ class Server:
         logger.info(f"Query processed for client {client_id}, triggering all clients list update.")
         if self.on_all_clients_update:
             self.on_all_clients_update() # Reuse existing callback
+
+    def periodic_cleanup(self):
+        """Periodic cleanup of resources"""
+        while self.running:
+            try:
+                time.sleep(300)  # Run every 5 minutes
+                if not self.running:
+                    break
+                
+                current_time = time.time()
+                if current_time - self.last_cleanup_time >= 300:  # 5 minutes
+                    logger.info("Running periodic cleanup...")
+                    
+                    # Clean up old temporary files
+                    if hasattr(self.data_processor, 'cleanup_temp_files'):
+                        self.data_processor.cleanup_temp_files()
+                    
+                    # Force garbage collection
+                    import gc
+                    gc.collect()
+                    
+                    # Log memory usage
+                    try:
+                        import psutil
+                        process = psutil.Process()
+                        memory_mb = process.memory_info().rss / 1024 / 1024
+                        logger.info(f"Server memory usage: {memory_mb:.1f} MB")
+                    except ImportError:
+                        pass  # psutil not available
+                    
+                    self.last_cleanup_time = current_time
+                    
+            except Exception as e:
+                logger.error(f"Error in periodic cleanup: {e}")
+                time.sleep(60)  # Wait a minute before retrying
 
 
 if __name__ == "__main__":

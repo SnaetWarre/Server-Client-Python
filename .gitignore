@@ -1,12 +1,6 @@
 /Data/Arrest_Data_from_2020_to_Present.csv
 /Data/processed_arrest_data.csv
 
-/app/server/server_data.db
-/app/server/server_data.db-journal
-/app/server/server_data.db-lock
-/app/server/server_data.db-trace
-/app/server/server_data.db-wal
-
 /app/client/__pycache__/*
 /app/client/client_gui.pyc
 /app/client/client_gui.pyo
@@ -21,10 +15,29 @@
 /app/server/server_gui.pyw
 /app/server/server_gui.pyz
 
-
 app/shared/__pycache__/protocol.cpython-312.pyc
 app/shared/__pycache__/constants.cpython-312.pyc
 app/shared/__pycache__/protocol.cpython-310.pyc
 app/shared/__pycache__/constants.cpython-310.pyc
-app/server/server_data.db-shm
+
+# PostgreSQL and Docker
+postgres_data/
+
+# Migration logs
+migration_*.log
+
+# Environment files
+.env
+.env.local
+
+# IDE files
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS files
+.DS_Store
+Thumbs.db
+
 .cursor/generalrule.mdc

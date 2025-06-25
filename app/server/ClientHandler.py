@@ -2,7 +2,7 @@ import threading
 import socket
 import queue
 import time
-import sqlite3
+import psycopg2
 import re
 import logging
 import os
@@ -237,9 +237,9 @@ class ClientHandler(threading.Thread):
                     })
                     
                     self.server.log_activity(f"Client logged in: {client_info['nickname']} ({client_info['email']})")
-                except sqlite3.OperationalError as sqlerr:
+                except psycopg2.OperationalError as sqlerr:
                     error_msg = str(sqlerr)
-                    logger.error(f"SQLite error during login: {error_msg}")
+                    logger.error(f"PostgreSQL error during login: {error_msg}")
                     
                     if "no column named address" in error_msg:
                         self.send_error("Login failed: Database schema needs to be updated. Please restart the server.")
@@ -278,7 +278,7 @@ class ClientHandler(threading.Thread):
             self.send_error("Logout failed: not logged in")
     
     def handle_query(self, data):
-        """Handle a query request"""
+        """Handle a query request with async processing"""
         if not self.client_info or not self.session_id:
             self.send_error("Query failed: not logged in")
             return
@@ -304,21 +304,17 @@ class ClientHandler(threading.Thread):
 
             logger.info(f"Processing query {query_type_id} from {self.client_info['nickname']} with params: {parameters}")
 
-            # --- Process the query based on query_type_id ---
+            # --- Process the query asynchronously based on query_type_id ---
             result = {}
-            if query_type_id == 'query1':
-                 result = self.data_processor.process_query1(parameters)
-            elif query_type_id == 'query2':
-                 result = self.data_processor.process_query2(parameters)
-            elif query_type_id == 'query3':
-                 result = self.data_processor.process_query3(parameters) # This one needs plot generation
-            elif query_type_id == 'query4':
-                 result = self.data_processor.process_query4(parameters)
+            
+            # Use async processing for heavy queries
+            if query_type_id == 'query4':
+                # Query 4 (map generation) is the most resource-intensive
+                logger.info(f"Starting async processing for {query_type_id}")
+                result = self.data_processor.process_query_async(query_type_id, parameters)
             else:
-                 # Handle unknown queryX type
-                 logger.error(f"Unknown query type identifier received: {query_type_id}")
-                 self.send_error(f"Query failed: Unknown query type identifier: {query_type_id}")
-                 return
+                # For other queries, use regular processing but with timeout
+                result = self.data_processor.process_query_async(query_type_id, parameters)
 
             # --- Log the raw result from processor --- 
             logger.info(f"HANDLE_QUERY: Result received from processor ({query_type_id}): {result.get('status')}, map_path_present={result.get('map_filepath') is not None}")
