@@ -1,86 +1,94 @@
-# Dataset Query Socket Application
+# Dataset Query Client-Server Application
 
-A client-server socket application for dataset analysis and querying, with user authentication and moderator capabilities.
+A desktop client-server application for controlled exploration of the Los Angeles arrest dataset. The project combines a custom TCP protocol, authenticated PostgreSQL persistence, moderator tooling, analytical queries, and PySide6 interfaces.
 
-## Features
+Built as an individual advanced programming and mathematics project at Howest.
 
-### Server-side (Moderator):
-- Graphical user interface for managing the server
-- User registration and authentication
-- Track client connections and their information (name, nickname, email)
-- Monitor and display client search queries
-- View query popularity statistics
-- Send broadcast messages to connected clients
-- Monitor server logs in real-time
+## Capabilities
 
-### Client-side:
-- Graphical user interface using PySide6 (Qt)
-- Registration and login functionality
-- Send custom messages to the server
-- Execute dataset queries with parameters
-- View query results
-- Receive broadcast messages from the server
-- Track query history
+### Moderator server
 
-## Requirements
+- Starts and stops the socket server from a desktop interface.
+- Registers and authenticates users against PostgreSQL.
+- Tracks connected clients, queries, and query popularity.
+- Shows server logs and client history in real time.
+- Broadcasts messages to all connected clients.
 
-- Python 3.6 or higher
-- PySide6 >= 6.4.0
-- seaborn >= 0.12.0
-- pandas >= 1.5.0
-- matplotlib >= 3.6.0
-- contextily >= 1.3.0
-- folium
+### Client
 
+- Registers and signs users in.
+- Runs parameterized dataset queries without exposing the source dataset.
+- Displays analytical results and query history.
+- Sends messages and receives moderator broadcasts.
 
+## Architecture
 
-## How to Run
+```text
+PySide6 client
+    │  framed JSON messages over TCP
+    ▼
+threaded Python socket server
+    ├── protocol validation and authentication
+    ├── pandas-based dataset queries
+    └── PostgreSQL users, sessions, and query history
+```
 
-### Starting the Enhanced Server with GUI
+Messages use a shared protocol module and an explicit length prefix, avoiding assumptions that one socket read equals one complete message. Each client connection is handled independently while the moderator interface receives thread-safe status updates.
 
-1. Open a terminal/command prompt
-2. Navigate to the project directory
-3. Run the server:
-   ```
-   python Server/server_gui.py
-   ```
-4. The server moderator GUI will appear
-5. Set the host and port (defaults to 127.0.0.1:8888)
-6. Click "Start Server" to start listening for connections
+## Run locally
 
-### Starting the Enhanced Client
+Requirements: Python 3.10 or newer, Docker with Compose, and a desktop session for PySide6.
 
-1. Open a new terminal/command prompt
-2. Navigate to the project directory
-3. Run the client:
-   ```
-   python Client/client_advanced.py
-   ```
-4. The client GUI will appear
-5. Enter the server IP and port (defaults to 127.0.0.1:8888)
-6. Click "Connect" to connect to the server
-7. Register a new user account or login with existing credentials
-8. Once logged in, you can send messages and execute queries
+```bash
+git clone https://github.com/SnaetWarre/Server-Client-Python.git
+cd Server-Client-Python
 
-## Usage
+python -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
 
-### Server Features
+docker compose up -d
+python run_server.py
+```
 
-- **Logs Tab**: View real-time server logs
-- **Clients Tab**: See a list of connected clients and their information
-- **Query Statistics Tab**: View popularity of different query types
-- **Client Details Tab**: View detailed information about a specific client and their query history
-- **Broadcast Messages**: Send messages to all connected clients
+Open a second terminal in the same virtual environment:
 
-### Client Features
+```bash
+python run_client.py
+```
 
-- **Registration**: Create a new user account with name, nickname, email, and password
-- **Login**: Authenticate with existing credentials
-- **Query Tab**: Select query types, set parameters, and view results
-- **Messages Tab**: Send and receive messages to/from the server
-- **Query History Tab**: View history of executed queries
+The launcher scripts use the actual application modules under `app/server` and `app/client`. The server and client default to `127.0.0.1:8888`; the interfaces allow those values to be changed.
 
-## Dataset Integration
+## Project structure
 
-This application is designed to work with datasets from Kaggle.com. [Arrest Data in Los Angeles](https://www.kaggle.com/datasets/arsri1/arrest-data-in-los-angeles/data) The server holds the dataset and processes queries from clients, while clients can request different types of analysis without direct access to the dataset.
+```text
+app/
+├── client/       # socket client, PySide6 interface, and widgets
+├── server/       # server, connection handlers, queries, and persistence
+└── shared/       # protocol constants and message framing
+Data/             # analysis scripts and generated plots
+init.sql          # PostgreSQL schema
+docker-compose.yml
+run_server.py
+run_client.py
+```
 
+## Verification
+
+```bash
+python -m compileall app run_server.py run_client.py
+
+# Requires the PostgreSQL container and configured test database
+pytest test_postgres.py
+```
+
+Continuous integration runs the dependency-independent source compilation check. The PostgreSQL integration test remains a local check because it expects the project database configuration.
+
+## Dataset and scope
+
+The application uses the public [Los Angeles arrest dataset on Kaggle](https://www.kaggle.com/datasets/arsri1/arrest-data-in-los-angeles/data). It is an academic desktop application rather than an internet-facing production service. A production version would require transport encryption, centrally managed secrets, stricter authorization, migration tooling, observability, and explicit data-retention controls.
+
+## Further reading
+
+- [Portfolio case study](https://snaetwarre.github.io/My-Portofolio/work/dataset-query.html)
+- Generated exploratory plots are available under [Data/plots](Data/plots).
